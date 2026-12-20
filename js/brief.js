@@ -294,13 +294,30 @@
     wizard.querySelector(".step-count").textContent = stepCount(state.step);
     wizard.querySelector(".wizard-nav").innerHTML = navHTML(state.step);
     if (gridEl) gridEl.setAttribute("data-done", String(state.step === DONE));
+    renderCard();                       // finish rendering the step and the card first, then decide whether to scroll
     var title = wizard.querySelector('.wstep.is-current .q-title');
     if (title) title.focus({ preventScroll: true });
-    // keep the panel in view on phones when the new question starts above the fold
-    var top = wizard.getBoundingClientRect().top;
-    var head = document.querySelector(".site-header");
-    if (top < (head ? head.getBoundingClientRect().bottom : 0)) wizard.scrollIntoView({ behavior: smooth(), block: "start" });
-    renderCard();
+    revealStep();
+  }
+
+  /* Move the page only when the new step needs it: its question must sit below the header, and when the question,
+     its options and Next fit on the screen together, Next must be on it. A long step simply scrolls on its own.
+     Positions are read after rendering and applied once; there are no timers. */
+  function revealStep() {
+    var q = wizard.querySelector(".wstep.is-current .q-title");
+    var next = wizard.querySelector(".wizard-nav .btn--navy, .wizard-nav [data-act]");
+    if (!q) return;
+    var hb = (window.BE_LAND ? window.BE_LAND.stickyTop() : 65) + 12;
+    var vh = window.innerHeight;
+    var qTop = q.getBoundingClientRect().top;
+    var dy = 0;
+    if (qTop < hb) {
+      dy = qTop - hb;                                              // the question is hidden behind the header
+    } else if (next && next.getBoundingClientRect().height) {
+      var over = next.getBoundingClientRect().bottom - (vh - 12);  // Next is below the fold
+      if (over > 0) dy = Math.min(over, qTop - hb);                // never push the question itself under the header
+    }
+    if (Math.abs(dy) > 1) window.scrollBy({ top: dy, left: 0, behavior: smooth() });
   }
 
   function renderDoneSum() {

@@ -212,25 +212,186 @@
   window.addEventListener("scroll", onScroll, { passive: true });
   onScroll();
 
-  // current section in the navigation
+  /* ================= Same-page navigation: one system =================
+     Where a link lands is decided in CSS (html scroll-padding-top = the settled header; scroll-margin-top on a
+     section cancels its own top padding and leaves --anchor-gap). The script reads those same numbers, so native
+     fragment navigation, a direct hash and a click all agree. Nothing is re-aligned after the scroll starts:
+     there are no positioning timers, and a visitor who scrolls away is never pulled back.
+       #top      -> a real element at the start of the document (the header is sticky and cannot be a target)
+       #brief    -> the wizard (step one, its options and Next), the intro stays one scroll above
+       form links (data-topic / data-audience / data-land="form") -> the request card, message field in view */
+
+  var HEADER = $(".site-header");
+  var ANCHOR_SEL = "a[href^='#']";
   var navLinks = $$(".nav-list a[href^='#']");
   var targets = navLinks.map(function (a) { return document.getElementById(a.getAttribute("href").slice(1)); }).filter(Boolean);
-  if ("IntersectionObserver" in window && targets.length) {
-    var visible = new Set();
-    var mark = function () {
-      var id = null;
-      targets.some(function (el) { if (visible.has(el)) { id = el.id; return true; } return false; });
-      navLinks.forEach(function (a) {
-        if (a.getAttribute("href") === "#" + id) a.setAttribute("aria-current", "true");
-        else a.removeAttribute("aria-current");
-      });
-    };
-    var io = new IntersectionObserver(function (entries) {
-      entries.forEach(function (e) { if (e.isIntersecting) visible.add(e.target); else visible.delete(e.target); });
-      mark();
-    }, { rootMargin: "-35% 0px -60% 0px", threshold: 0 });
-    targets.forEach(function (el) { io.observe(el); });
+  var selected = null;           // {id, y}: the card the visitor chose when two cards share a row
+  var userMoved = false;         // wheel / touch / keys seen: the page is theirs, nothing may reposition it
+
+  function px(v) { var n = parseFloat(v); return isNaN(n) ? 0 : n; }
+  function stickyTop() { return px(getComputedStyle(root).scrollPaddingTop); }          // settled header
+  function viewH() { return window.innerHeight || root.clientHeight; }
+  function docY(el) { return el.getBoundingClientRect().top + window.pageYOffset; }
+  function maxY() { return Math.max(0, root.scrollHeight - viewH()); }
+
+  /* final scrollTop for an element, plus optional controls that must stay in view (never at the cost of the element's own top) */
+  function finalTop(el, ensure) {
+    // the header is taller while the page is at its very top and shrinks to its settled height as soon as it scrolls:
+    // everything below it then moves up by the difference, so aim for the position the page will have after that
+    var shrink = HEADER && !root.classList.contains("is-scrolled") ? Math.max(0, HEADER.getBoundingClientRect().height - stickyTop()) : 0;
+    var top = docY(el) - shrink - stickyTop() - px(getComputedStyle(el).scrollMarginTop);
+    var pad = 12;
+    (ensure || []).forEach(function (c) {
+      if (!c || !c.getBoundingClientRect().height) return;
+      var r = c.getBoundingClientRect();
+      var need = r.bottom + window.pageYOffset - shrink - (viewH() - pad);
+      var ownTop = r.top + window.pageYOffset - shrink - stickyTop() - pad;   // that control's own top must stay visible
+      if (need > top) top = Math.min(need, Math.max(top, ownTop));
+    });
+    return Math.max(0, Math.min(top, maxY()));
   }
+  function scrollToY(y, instant) {
+    window.scrollTo({ top: y, left: 0, behavior: instant || reduced() ? "auto" : "smooth" });
+  }
+
+  function targetFor(link, el) {
+    if (link && (link.matches("[data-topic], [data-audience]") || link.getAttribute("data-land") === "form")) {
+      var card = $(".form-card");
+      if (card) return { el: card, ensure: function () { return [msg0(), $("#brief-attachment")]; }, focus: $("#f-audience") };
+    }
+    if (el.id === "brief") {
+      var wiz = $("#brief-wizard");
+      if (wiz && wiz.children.length) {
+        return { el: wiz, ensure: function () { return [$('.wizard [data-nav="next"]')]; },
+                 focus: $(".wstep.is-current .q-title", wiz) || wiz.querySelector("[tabindex]") };
+      }
+    }
+    if (el.id === "top") return { el: el, top: true, focus: null };
+    var head = el.matches("h1, h2, h3") ? el : $("h2[id$='-title'], .q-title", el);
+    return { el: el, ensure: function () { return []; }, focus: head };
+  }
+  function msg0() { return document.getElementById("f-msg"); }
+
+  function land(link, id, instant) {
+    var el = document.getElementById(id);
+    if (!el) return false;
+    var tg = targetFor(link, el);
+    var y = tg.top ? 0 : finalTop(tg.el, tg.ensure ? tg.ensure() : []);
+    scrollToY(y, instant);
+    if (tg.focus) {
+      if (!tg.focus.hasAttribute("tabindex")) tg.focus.setAttribute("tabindex", "-1");
+      tg.focus.focus({ preventScroll: true });          // a heading or a group: never a text field, so no phone keyboard
+    }
+    // remember the card that was chosen and where the page is meant to rest; it stays chosen until the visitor scrolls away
+    selected = nav_targets_has(id) ? { id: id, y: y, moving: true } : null;
+    track();
+    return true;
+  }
+  function nav_targets_has(id) { return targets.some(function (t) { return t.id === id; }); }
+
+  // expose to the rest of the page (brief + form flows)
+  window.BE_LAND = { toEl: function (el, ensure, instant) { scrollToY(finalTop(el, ensure), instant); }, finalTop: finalTop, stickyTop: stickyTop };
+
+  document.addEventListener("click", function (e) {
+    var a = e.target.closest && e.target.closest(ANCHOR_SEL);
+    if (!a || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    var raw = a.getAttribute("href");
+    if (raw.length < 2) return;
+    var id;
+    try { id = decodeURIComponent(raw.slice(1)); } catch (x) { return; }
+    if (!document.getElementById(id)) return;
+    e.preventDefault();
+    if (menuOpen && menuOpen()) setMenu(false, false);
+    if (pop && !pop.hidden) setPop(false, false);
+    if (location.hash !== raw && window.history && history.pushState) {
+      try { history.pushState(null, "", location.pathname + location.search + raw); } catch (x2) { location.hash = raw; }
+    }
+    land(a, id, false);
+  });
+  ["wheel", "touchstart", "keydown", "mousedown"].forEach(function (ev) {
+    window.addEventListener(ev, function (e) {
+      if (ev === "keydown" && !/^(Page|Arrow|Home|End| )/.test(e.key)) return;
+      userMoved = true;
+      if (selected) selected.moving = false;           // the visitor took over: distance from the landing now counts
+    }, { passive: true });
+  });
+
+  /* current link: the card or section under a line just below the header; a chosen card wins a shared row */
+  var cards = $$("#buyers, #developers");
+  var tracking = false;
+  function sharedRow() {
+    var vis = cards.filter(function (c) { return c.offsetParent !== null; });
+    if (vis.length < 2) return false;
+    return Math.abs(vis[0].getBoundingClientRect().top - vis[1].getBoundingClientRect().top) < 40;
+  }
+  function paint() {
+    tracking = false;
+    var hb = HEADER ? HEADER.getBoundingClientRect().bottom : 0;
+    var line = hb + Math.min(180, (viewH() - hb) * 0.3);
+    var cands = targets.filter(function (el) { var r = el.getBoundingClientRect(); return r.height && r.top <= line && r.bottom > line; });
+    var pick = null;
+    if (cands.length) pick = (selected && cands.filter(function (c) { return c.id === selected.id; })[0]) || cands[0];
+    var id = pick ? pick.id : null;
+    navLinks.forEach(function (a) {
+      if (id && a.getAttribute("href") === "#" + id) a.setAttribute("aria-current", "true"); else a.removeAttribute("aria-current");
+    });
+    var shared = sharedRow();
+    cards.forEach(function (c) {
+      if (shared && selected && selected.id === c.id) c.setAttribute("data-selected", ""); else c.removeAttribute("data-selected");
+    });
+    if (selected) {
+      if (selected.moving && selected.y !== null && Math.abs(window.pageYOffset - selected.y) <= 2) selected.moving = false;
+      if (!selected.moving && selected.y !== null && Math.abs(window.pageYOffset - selected.y) > viewH() * 0.4) {
+        selected = null;                              // the visitor scrolled away: normal tracking resumes
+      }
+    }
+  }
+  function settled() {                                // a scroll (ours or the browser's) has come to rest
+    if (!selected) return;
+    if (selected.y === null) selected.y = window.pageYOffset;
+    selected.moving = false;
+  }
+  if ("onscrollend" in window) window.addEventListener("scrollend", settled);
+  else {                                              // older engines: rest = no scroll event for a moment
+    var restT = 0;
+    window.addEventListener("scroll", function () { clearTimeout(restT); restT = setTimeout(settled, 180); }, { passive: true });
+  }
+  function track() { if (!tracking) { tracking = true; requestAnimationFrame(paint); } }
+  window.addEventListener("scroll", track, { passive: true });
+  window.addEventListener("resize", track);
+  window.addEventListener("hashchange", function () {
+    var id = location.hash.slice(1);
+    selected = id && nav_targets_has(id) ? { id: id, y: null, moving: true } : null;
+    track();
+  });
+  window.addEventListener("popstate", track);
+  var initial = decodeURIComponent((location.hash || "").slice(1));
+  if (initial && nav_targets_has(initial)) selected = { id: initial, y: null, moving: true };
+  track();
+  // a direct hash: once fonts and images have settled, put it where a click would (only if the visitor has not moved yet)
+  window.addEventListener("load", function () {
+    var done = function () {
+      if (userMoved || !initial || !document.getElementById(initial)) return;
+      land($("a[href='#" + initial + "']"), initial, true);
+    };
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(done); else done();
+  });
+
+  /* a side panel taller than the usable screen must scroll with the page instead of sticking */
+  function stickyGuard() {
+    var hb = stickyTop();
+    $$(".brief-side, .contact-copy").forEach(function (el) {
+      var inner = el.firstElementChild ? el.scrollHeight : el.offsetHeight;
+      el.classList.toggle("is-tall", Math.max(inner, el.offsetHeight) > viewH() - hb - 32);
+    });
+  }
+  window.addEventListener("resize", stickyGuard);
+  window.addEventListener("load", stickyGuard);
+  if ("ResizeObserver" in window) {
+    var ro = new ResizeObserver(stickyGuard);
+    $$(".brief-side, .contact-copy").forEach(function (el) { ro.observe(el); });
+  }
+  stickyGuard();
 
   // phone and tablet menu
   var toggle = $(".menu-toggle");
@@ -499,7 +660,8 @@
         var card = document.getElementById("brief-card");
         if (window.BE_BRIEF && window.BE_BRIEF.open) window.BE_BRIEF.open();
         if (card) {
-          card.scrollIntoView({ behavior: reduced() ? "auto" : "smooth", block: "center" });
+          // bring the card to the top of the page's usable area (a tall card is aligned at its start, never centred)
+          if (window.BE_LAND) window.BE_LAND.toEl(card, []);
           card.setAttribute("tabindex", "-1");
           card.focus({ preventScroll: true });
         }
@@ -687,8 +849,11 @@
 
   /* ---------- routes into the form ---------- */
 
-  function focusFormSoon() {
-    setTimeout(function () { msg.focus({ preventScroll: true }); }, reduced() ? 0 : 450);
+  // The page links already scroll to the request card (BE_LAND); focus goes to the visible audience group, never to the
+  // text field, so no phone keyboard opens over the form. Used by callers that arrive without a link click.
+  function focusForm() {
+    var g = $("#f-audience");
+    if (g) g.focus({ preventScroll: true });
   }
   function setTopic(tp) {
     setAudience(tp === "developer" ? "developer" : "buyer");
@@ -701,7 +866,7 @@
       var au = a.getAttribute("data-audience");
       if (au) setAudience(au);
       if (tp) setTopic(tp);
-      focusFormSoon();
+      // landing and focus are handled by the shared navigation handler once the new context is rendered
     });
   });
 
@@ -719,7 +884,7 @@
     });
   });
 
-  window.BE.focusForm = focusFormSoon;
+  window.BE.focusForm = focusForm;
   window.BE.setTopic = setTopic;
   window.BE.attachBrief = function (fromCard) {
     if (audience !== "buyer") setAudience("buyer");   // a developer request never carries the brief
@@ -728,9 +893,11 @@
     update();
     if (!fromCard) return;
     if (attachStatus) attachStatus.textContent = t("card.sent");
-    var target = attachEl && !attachEl.hidden ? attachEl : form;
-    target.scrollIntoView({ behavior: reduced() ? "auto" : "smooth", block: "center" });
-    setTimeout(function () { msg.focus({ preventScroll: true }); }, reduced() ? 0 : 500);
+    // the request card, with the message field and the attachment confirmation both in view
+    var card = $(".form-card") || form;
+    if (window.BE_LAND) window.BE_LAND.toEl(card, [msg, attachEl && !attachEl.hidden ? attachEl : null]);
+    var g = $("#f-audience");
+    if (g) g.focus({ preventScroll: true });
   };
   window.BE.isAttached = function () { return attached; };
   window.BE.refreshAttachment = function () { renderAttachment(); update(); };
