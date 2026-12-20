@@ -1,0 +1,15 @@
+{
+  "name": "Bridge Estate",
+  "short_name": "Bridge Estate",
+  "lang": "ka",
+  "start_url": "./",
+  "scope": "./",
+  "display": "browser",
+  "background_color": "#25334E",
+  "theme_color": "#25334E",
+  "icons": [
+    { "src": "assets/icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "assets/icons/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "assets/icons/maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}
